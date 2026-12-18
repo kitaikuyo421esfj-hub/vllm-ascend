@@ -549,7 +549,7 @@ presets:
       label: Qwen3.5-397B-A17B, section 5.5
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html#55-prefill-decode-disaggregation-950dt-products
     select: *pd_select
-    args: ['--gpu-memory-utilization', '0.95']
+    args: ['--gpu-memory-utilization', '0.95', '--mamba-ssm-cache-dtype', bfloat16]
     # One instance per role keeps the Ascend proxy and Mooncake transfer
     # together so that the MXFP8 KV scales travel with the cache.
     roles:
@@ -592,6 +592,7 @@ presets:
         tp: 2
         data_parallel_lb: internal
         args:
+          - '--no-enable-prefix-caching'
           - '--host'
           - $DECODE_NODE_1
           - '--port'
@@ -938,6 +939,7 @@ presets:
         tp: 2
         data_parallel_lb: internal
         args:
+          - '--no-enable-prefix-caching'
           - '--data-parallel-size-local'
           - '4'
           - '--data-parallel-address'
