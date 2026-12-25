@@ -526,6 +526,41 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     # required for objects that predate the class swap.
     enable_hamming_sparse: bool = False
 
+    def _start_prefill_plan(self, attn_metadata: AscendMetadata, tokens: int, max_query: int):
+        """Overlap the first long TND plan of a step with packed QKV preparation."""
+        if (
+            tokens < 1024
+            or self.num_heads != 16
+            or self.num_kv_heads != 1
+            or not self.vllm_config.model_config.enforce_eager
+            or attn_metadata.query_start_loc_gpu is None
+            or attn_metadata.seq_lens_gpu is None
+            or "lengths" in self._qfa_step_cache(attn_metadata)
+        ):
+            return None
+
+        # Lengths are shared across layers. Produce them on the caller stream
+        # and retain the plan there until its last downstream consumer finishes.
+        cu_q, used_kv = self._qfa_step_lengths(attn_metadata, tokens)
+        main = torch.npu.current_stream()
+        stream = getattr(self, "_prefill_plan_stream", None)
+        if stream is None:
+            stream = self._prefill_plan_stream = torch.npu.Stream()
+        stream.wait_stream(main)
+        with torch.npu.stream(stream):
+            cu_q.record_stream(stream)
+            used_kv.record_stream(stream)
+            plan = self._get_qfa_metadata(
+                attn_metadata,
+                cu_seqlens_q=cu_q,
+                seqused_kv=used_kv,
+                max_seqlen_q=max_query,
+                mask_mode=QFA_MASK_MODE_CAUSAL,
+                layout_q_descale=QFA_LAYOUT_TND,
+            )
+            plan.record_stream(main)
+        return stream
+
     def _qfa_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         cache = getattr(attn_metadata, "qfa_metadata_cache", None)
         if cache is None:
@@ -948,19 +983,24 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 self.kv_sharing_target_layer_name is None
                 and self.num_heads * max_query > self.num_kv_heads * QFA_QSCALE_N2TGD_MAX_G_TIMES_QS
             ):
-                prepared = prepare_packed_prefill(
-                    query[:tokens],
-                    qw,
-                    kw,
-                    table,
-                    layer.v_cache_scale_float_reciprocal,
-                    attn_metadata.slot_mapping[:tokens],
-                    kv_cache,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    eps,
-                    self._qfa_step_cache(attn_metadata),
-                )
+                plan_stream = self._start_prefill_plan(attn_metadata, tokens, max_query)
+                try:
+                    prepared = prepare_packed_prefill(
+                        query[:tokens],
+                        qw,
+                        kw,
+                        table,
+                        layer.v_cache_scale_float_reciprocal,
+                        attn_metadata.slot_mapping[:tokens],
+                        kv_cache,
+                        self.num_heads,
+                        self.num_kv_heads,
+                        eps,
+                        self._qfa_step_cache(attn_metadata),
+                    )
+                finally:
+                    if plan_stream is not None:
+                        torch.npu.current_stream().wait_stream(plan_stream)
                 if prepared is not None:
                     q8, scales, gate = prepared
                     notify_kv_cache_written()
