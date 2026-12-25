@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 class TestGdnGather(unittest.TestCase):
     def setUp(self):
-        path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/qwen_pp_agmm.py"
+        path = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/qwen_pp_agmm.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))
         tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
         self.meta = NS(num_prefills=1, num_decodes=0)

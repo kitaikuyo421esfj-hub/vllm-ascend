@@ -46,6 +46,7 @@ from vllm.utils.torch_utils import LayerNameType, _encode_layer_name, _resolve_l
 
 from vllm_ascend.ascend_config import SchedulerConfig, get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.qwen_pp_agmm import try_gdn_agmm
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -56,7 +57,6 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
-from vllm_ascend.ops.qwen_pp_agmm import try_gdn_agmm
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -501,12 +501,6 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         if not start <= self.layer_idx < end:
             raise ValueError(f"Qwen3.5 layer {self.layer_idx} outside PP stage [{start}, {end})")
         self._pp_sp_tp_size = vllm_config.parallel_config.tensor_parallel_size
-        self._pp_sp_first = self.layer_idx == start
-        self._pp_sp_last = self.layer_idx == end - 1
-        projection = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
-        if getattr(projection, "custom_op", None) is not None:
-            raise ValueError("PP stage SP cannot combine with a custom output projection collective")
-        projection.reduce_results = False
         self._pp_agmm = (
             layer_type == "linear_attention"
             and self._pp_sp_tp_size == 2
@@ -515,6 +509,12 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
             and vllm_config.lora_config is None
             and is_950()
         )
+        self._pp_sp_first = self.layer_idx == start
+        self._pp_sp_last = self.layer_idx == end - 1
+        projection = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
+        if getattr(projection, "custom_op", None) is not None:
+            raise ValueError("PP stage SP cannot combine with a custom output projection collective")
+        projection.reduce_results = False
         if self._pp_sp_first:
             logger.info("Qwen3.5 PP stage SP layers=[%d,%d) TP=%d full PP boundary", start, end, self._pp_sp_tp_size)
         return
