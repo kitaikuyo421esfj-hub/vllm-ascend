@@ -583,6 +583,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         2. Core attention (custom op)
         3. Output projection
         """
+        # Qwen binds forward onto the upstream class, which does not inherit
+        # the private Ascend helpers.
+        return AscendGatedDeltaNetAttention._forward_with_qkvz(self, hidden_states, output)
+
+    def _forward_with_qkvz(
+        self,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor | None = None,
+        *,
+        packed_qkvz: torch.Tensor | None = None,
+    ):
         pcp_group = getattr(self.out_proj, "pcp_group", None)
         metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
@@ -598,7 +609,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_tokens = hidden_states.size(0)
         core_attn_out = None
         input_is_scatter_ordered = False
-        packed_qkvz = None
         packed_ba = None
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
@@ -610,7 +620,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
+                if packed_qkvz is not None:
+                    # AGMM also returns the gathered input used by the BA projection.
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                elif torch.compiler.is_compiling():
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)

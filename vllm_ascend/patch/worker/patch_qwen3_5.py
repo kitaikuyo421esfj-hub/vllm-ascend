@@ -46,6 +46,7 @@ from vllm.utils.torch_utils import LayerNameType, _encode_layer_name, _resolve_l
 
 from vllm_ascend.ascend_config import SchedulerConfig, get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
+from vllm_ascend.attention.qwen_pp_agmm import try_gdn_agmm
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_add_norm_quant
@@ -355,13 +356,22 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                     in_proj,
                 )
 
-        if use_sp:
+        projected = None
+        if stage_sp and is_gdn and getattr(self, "_pp_agmm", False):
+            projected = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens)
+        if use_sp and projected is None:
             # Attention (full and GDN) needs the full token sequence; the
             # sequence-parallel output projection above it leaves partial
             # sums that the reduce-scatter below completes on the shard.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
-        if self.layer_type == "linear_attention":
+        if projected is not None:
+            qkvz, gathered = projected
+            hidden_states = AscendGatedDeltaNetAttention._forward_with_qkvz(
+                self.linear_attn, gathered, packed_qkvz=qkvz
+            )
+            del projected, qkvz, gathered
+        elif is_gdn:
             hidden_states = self.linear_attn(hidden_states=hidden_states)
         elif self.layer_type == "full_attention":
             hidden_states = self.self_attn(
@@ -491,6 +501,14 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         if not start <= self.layer_idx < end:
             raise ValueError(f"Qwen3.5 layer {self.layer_idx} outside PP stage [{start}, {end})")
         self._pp_sp_tp_size = vllm_config.parallel_config.tensor_parallel_size
+        self._pp_agmm = (
+            layer_type == "linear_attention"
+            and self._pp_sp_tp_size == 2
+            and vllm_config.parallel_config.pipeline_parallel_size == 4
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.lora_config is None
+            and is_950()
+        )
         self._pp_sp_first = self.layer_idx == start
         self._pp_sp_last = self.layer_idx == end - 1
         projection = self.linear_attn.out_proj if layer_type == "linear_attention" else self.self_attn.o_proj
