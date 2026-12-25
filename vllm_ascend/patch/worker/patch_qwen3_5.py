@@ -56,6 +56,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.qwen_pp_mmrs import install_pp_mmrs
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -378,7 +379,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                 hidden_states = hidden_states * (self.attn_layer_scale.to(hidden_states.dtype) + 1)
 
         if use_sp:
-            hidden_states = sp_reduce_scatter(hidden_states)
+            if not getattr(self, "_pp_mmrs", False):
+                hidden_states = sp_reduce_scatter(hidden_states)
         elif pp_tp_size:
             hidden_states = tensor_model_parallel_all_reduce(hidden_states)
 
@@ -497,6 +499,7 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         if getattr(projection, "custom_op", None) is not None:
             raise ValueError("PP stage SP cannot combine with a custom output projection collective")
         projection.reduce_results = False
+        self._pp_mmrs = not self.layer_scale and install_pp_mmrs(projection, vllm_config)
         if self._pp_sp_first:
             logger.info("Qwen3.5 PP stage SP layers=[%d,%d) TP=%d full PP boundary", start, end, self._pp_sp_tp_size)
         return
