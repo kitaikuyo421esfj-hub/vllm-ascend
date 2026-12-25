@@ -56,6 +56,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.ops.qwen_pp_agmm import try_gdn_agmm
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -355,13 +356,22 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
                     in_proj,
                 )
 
-        if use_sp:
+        projected = None
+        if stage_sp and is_gdn and getattr(self, "_pp_agmm", False):
+            projected = try_gdn_agmm(self.linear_attn, hidden_states, full_num_tokens)
+        if use_sp and projected is None:
             # Attention (full and GDN) needs the full token sequence; the
             # sequence-parallel output projection above it leaves partial
             # sums that the reduce-scatter below completes on the shard.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
-        if self.layer_type == "linear_attention":
+        if projected is not None:
+            qkvz, gathered = projected
+            hidden_states = AscendGatedDeltaNetAttention._forward_with_qkvz(
+                self.linear_attn, gathered, packed_qkvz=qkvz
+            )
+            del projected, qkvz, gathered
+        elif is_gdn:
             hidden_states = self.linear_attn(hidden_states=hidden_states)
         elif self.layer_type == "full_attention":
             hidden_states = self.self_attn(
@@ -497,6 +507,14 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         if getattr(projection, "custom_op", None) is not None:
             raise ValueError("PP stage SP cannot combine with a custom output projection collective")
         projection.reduce_results = False
+        self._pp_agmm = (
+            layer_type == "linear_attention"
+            and self._pp_sp_tp_size == 2
+            and vllm_config.parallel_config.pipeline_parallel_size == 4
+            and vllm_config.model_config.enforce_eager
+            and vllm_config.lora_config is None
+            and is_950()
+        )
         if self._pp_sp_first:
             logger.info("Qwen3.5 PP stage SP layers=[%d,%d) TP=%d full PP boundary", start, end, self._pp_sp_tp_size)
         return
